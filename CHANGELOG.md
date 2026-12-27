@@ -5,6 +5,12 @@ sheet shows. Put unreleased changes under "## Unreleased" as `- ` bullets.
 
 ## Unreleased
 
+## 1.0.6
+
+- Add a watch history screen with account and on-device history.
+- Improve personalized Shorts recommendations and report actual watch time.
+- Hide Shorts controls while the video is pressed and held.
+
 ## 1.0.5
 
 - The mini-player closes by swiping it to the right, like the swipe down it already had.

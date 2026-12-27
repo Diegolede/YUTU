@@ -106,6 +106,16 @@
     <!-- Section title in Library: videos watched. -->
     <string name="ui_history">History</string>
     <string name="ui_history_empty">Nothing watched yet.</string>
+    <!-- Full watch-history page (History.kt). -->
+    <string name="ui_history_see_all">See all</string>
+    <string name="ui_history_account">Account</string>
+    <string name="ui_history_device">This device</string>
+    <string name="ui_history_local_empty">Videos you watch on this phone show up here.</string>
+    <string name="ui_history_clear_all">Clear all</string>
+    <string name="ui_history_clear_title">Clear watch history?</string>
+    <string name="ui_history_clear_body">Removes the videos watched on this phone. Your YouTube account history is not changed.</string>
+    <string name="ui_history_clear">Clear</string>
+    <string name="ui_history_remove">Remove from watch history</string>
     <!-- Section title in Library. -->
     <string name="ui_playlists">Playlists</string>
     <string name="ui_playlist_empty_title">Nothing here yet</string>

@@ -286,7 +286,13 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     // ── Account (signed in) ──
     val accountStates = mutableStateMapOf<String, VideoAccountState>()
     private val accountAsked = HashSet<String>()
-    private val watched = HashSet<String>()
+    /** Reports actual watch time to the account (YouTube builds Shorts recommendations on it). */
+    private val watchTime = ShortsWatchTime(
+        scope,
+        id = { current?.id },
+        positionMs = { assigned[index]?.exo?.currentPosition ?: 0L },
+        playing = { active && playing && foreground && !userPaused && !covered && scrub == null },
+    )
     /** Short notes ("Sign in to like Shorts."), shown by the app shell. */
     var onMessage: (String) -> Unit = {}
 
@@ -296,6 +302,8 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     var channelMenu by mutableStateOf(false)
     /** A page (the channel) covers Shorts: the short waits, paused. */
     var covered by mutableStateOf(false)
+    /** A finger held on the short hides the title, shades, rail and tab bar (no UI over the video). */
+    var uiHidden by mutableStateOf(false)
     private var commentsFor: String? = null
 
     // ── Playback ──
@@ -365,6 +373,8 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         pageJob?.cancel()
         loading = false
         pendingFresh = false
+        watchTime.finish()
+        uiHidden = false
         releasePlayers()
         items = emptyList()
         next = null
@@ -415,6 +425,8 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         progress = 0f
         commentsOpen = false
         channelMenu = false
+        uiHidden = false
+        watchTime.finish()
         feedVersion++
         if (active) { markShown(); tick() }
     }
@@ -451,6 +463,8 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         commentsOpen = false
         channelMenu = false
         covered = false
+        uiHidden = false
+        watchTime.finish()
         playing = false
         buffering = false
         pool.forEach { it.exo.playWhenReady = false }
@@ -529,6 +543,8 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
     /** The pager settled on [page]. The short left behind rewinds, ready to play again. */
     fun select(page: Int) {
         if (page == index) return
+        watchTime.finish()
+        uiHidden = false
         assigned[index]?.exo?.let { it.playWhenReady = false; it.setSeekParameters(SeekParameters.EXACT); it.seekTo(0) }
         scrub = null
         index = page
@@ -713,7 +729,7 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         val duration = now?.exo?.duration ?: 0L
         progress = scrub ?: if (now != null && duration > 0) (now.exo.currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f
         accountFor(curId)
-        if (playing) joinHistory(curId)
+        watchTime.tick()
     }
 
     /**
@@ -876,13 +892,6 @@ class ShortsState(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    /** Watched Shorts join the account's history, as on YouTube (the start ping; no watch time). */
-    private fun joinHistory(id: String) {
-        if (!Account.signedIn || !watched.add(id)) return
-        scope.launch(Dispatchers.IO) {
-            runCatching { InnerTube.startWatch(id) }.onFailure { Log.w(TAG, "shorts: history for $id", it) }
-        }
-    }
 
     fun toggleLike() {
         val id = current?.id ?: return
@@ -1215,6 +1224,101 @@ private class CappedLoadControl(
     }
 }
 
+/**
+ * What the account actually watched in Shorts, as [WatchTimeReporter] does for long videos:
+ * startWatch (adds the Short to watch history) plus periodic watch-time pings for the seconds
+ * actually played. YouTube builds its recommendations on watch time; with only the start ping
+ * every Short looked abandoned at 0 s. Driven by [ShortsState.tickOnce], so no extra loop.
+ * All network calls run on IO; state lives on the main thread.
+ */
+private class ShortsWatchTime(
+    private val scope: CoroutineScope,
+    private val id: () -> String?,
+    private val positionMs: () -> Long,
+    private val playing: () -> Boolean,
+) {
+    private var session: InnerTube.WatchSession? = null
+    private var pending: String? = null
+    private var startedAt = 0L
+    private var lastPingAt = 0L
+    private var lastPos = 0.0
+    private var stretchFrom: Double? = null
+    private val starts = ArrayList<Double>()
+    private val ends = ArrayList<Double>()
+    private var pings = 0
+
+    fun tick() {
+        val current = id()
+        if (!Account.signedIn || current == null) { finish(); return }
+        val s = session
+        if (s == null || s.videoId != current) {
+            if (s != null) finish()
+            if (pending == current) return
+            pending = current
+            startedAt = SystemClock.uptimeMillis()
+            lastPingAt = startedAt
+            lastPos = 0.0
+            stretchFrom = null
+            scope.launch {
+                val started = withContext(Dispatchers.IO) {
+                    runCatching { InnerTube.startWatch(current) }
+                        .onFailure { if (it !is CancellationException) Log.w(TAG, "shorts: history for $current", it) }
+                        .getOrNull()
+                }
+                if (pending == current) { pending = null; session = started }
+            }
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        val pos = positionMs() / 1000.0
+        val on = playing()
+        if (on) {
+            if (stretchFrom == null) stretchFrom = lastPos
+        } else {
+            closeStretch(pos)
+        }
+        lastPos = pos
+        if (on && now - lastPingAt >= PingMs && starts.isNotEmpty()) send(playing = true, final = false)
+        else if (!on && (starts.isNotEmpty() || pings == 0)) send(playing = false, final = false)
+    }
+
+    /** Moved off this short (swipe, tab closed, Shorts off): final ping. */
+    fun finish() {
+        val s = session ?: run { pending = null; return }
+        closeStretch(lastPos)
+        send(playing = false, final = true)
+        session = null
+        pending = null
+        pings = 0
+    }
+
+    private fun closeStretch(at: Double) {
+        val from = stretchFrom ?: return
+        stretchFrom = null
+        if (at > from + 0.2) { starts += from; ends += at }
+    }
+
+    private fun send(playing: Boolean, final: Boolean) {
+        val s = session ?: return
+        val now = SystemClock.uptimeMillis()
+        val st = starts.toList()
+        val et = ends.toList()
+        starts.clear(); ends.clear()
+        lastPingAt = now
+        pings++
+        val pos = lastPos
+        val elapsed = (now - startedAt) / 1000.0
+        scope.launch(Dispatchers.IO) {
+            runCatching { InnerTube.pingWatchtime(s, pos, st, et, playing, elapsed, final) }
+                .onFailure { if (it !is CancellationException) Log.w(TAG, "shorts: watch time for ${s.videoId}", it) }
+        }
+    }
+
+    private companion object {
+        const val PingMs = 5_000L
+    }
+}
+
 // ── The page ────────────────────────────────────────────────────────────────
 
 /**
@@ -1343,14 +1447,31 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
     val window = LocalWindowLayout.current
     // Thumbs thrown by double taps, each where its tap landed (GitHub #47).
     val thumbs = remember { mutableStateListOf<TapThumb>() }
+    val reduced = rememberReducedMotion()
+    val chrome by animateFloatAsState(
+        if (shorts.uiHidden) 0f else 1f,
+        if (reduced) tween(0) else tween(140),
+        label = "shortChrome",
+    )
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
             .shortTaps(
                 page,
-                onTap = { if (shorts.index == page) shorts.togglePause() },
-                onDoubleTap = { at -> if (shorts.index == page && shorts.likeFromTap()) thumbs += TapThumb(at) },
+                onTap = {
+                    if (shorts.index == page) {
+                        if (shorts.uiHidden) shorts.uiHidden = false else shorts.togglePause()
+                    }
+                },
+                onDoubleTap = { at ->
+                    if (shorts.index == page) {
+                        shorts.uiHidden = false
+                        if (shorts.likeFromTap()) thumbs += TapThumb(at)
+                    }
+                },
+                onHoldStart = { if (shorts.index == page) shorts.uiHidden = true },
+                onHoldEnd = { shorts.uiHidden = false },
             ),
     ) {
         val wide = window.wide
@@ -1380,15 +1501,16 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
         // Shades for the status bar's icons and the text.
         Box(
             Modifier.fillMaxWidth().height(110.dp)
+                .graphicsLayer { alpha = chrome }
                 .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.38f), Color.Black.copy(alpha = 0f)))),
         )
         Box(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(330.dp)
+                .graphicsLayer { alpha = chrome }
                 .background(Brush.verticalGradient(0f to Color.Black.copy(alpha = 0f), 0.35f to Color.Black.copy(alpha = 0.18f), 1f to Color.Black.copy(alpha = 0.62f))),
         )
         // A finger on the progress line: the words make way for the time it lands on.
         val scrubbing = onScreen && shorts.scrub != null
-        val reduced = rememberReducedMotion()
         val swell by animateFloatAsState(
             if (scrubbing) 1f else 0f,
             if (reduced) tween(0) else spring(dampingRatio = 0.8f, stiffness = 900f),
@@ -1403,7 +1525,7 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                 window.foldX != null -> Modifier.fillMaxWidth().padding(start = videoWidth + 28.dp, end = 28.dp, bottom = overlayBottom + 8.dp)
                 else -> Modifier.width(videoStart).padding(start = 32.dp, end = 32.dp, bottom = 40.dp)
             }
-            Column(Modifier.align(Alignment.BottomStart).then(textPlace).graphicsLayer { alpha = 1f - swell }) {
+            Column(Modifier.align(Alignment.BottomStart).then(textPlace).graphicsLayer { alpha = (1f - swell) * chrome }) {
                 Text(details.item.channel, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = if (wide) 16.sp else 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, style = shade)
                 if (details.item.title.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
@@ -1432,7 +1554,7 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                     .padding(start = lineStart, bottom = lineCentre + LineTimeRaise)
                     .width(lineWidth)
                     .wrapContentWidth()
-                    .graphicsLayer { alpha = swell; translationY = (1f - swell) * 12.dp.toPx() },
+                    .graphicsLayer { alpha = swell * chrome; translationY = (1f - swell) * 12.dp.toPx() },
             )
         }
         Box(
@@ -1441,8 +1563,8 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                 .padding(start = lineStart, bottom = lineCentre - LineTouch / 2)
                 .width(lineWidth)
                 .height(LineTouch)
-                .graphicsLayer { alpha = ramp(barProgress(), 0.5f, 1f) }
-                .pointerInput(page) {
+                .graphicsLayer { alpha = ramp(barProgress(), 0.5f, 1f) * chrome }
+                .let { base -> if (shorts.uiHidden) base else base.pointerInput(page) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (shorts.index != page || shorts.durationMs <= 0) return@awaitEachGesture
@@ -1473,7 +1595,7 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
                             shorts.endScrub()
                         }
                     }
-                }
+                } }
                 .drawBehind {
                     val thick = lerpF(LineThickness.toPx(), LineScrubThickness.toPx(), swell)
                     val top = size.height / 2f - thick / 2f
@@ -1495,12 +1617,13 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
         val pausedAlpha by animateFloatAsState(if (onScreen && shorts.userPaused) 1f else 0f, tween(160), label = "shortPaused")
         Icon(
             AppIcons.PlayFill, contentDescription = null, tint = Ink,
-            modifier = Modifier.align(Alignment.Center).size(56.dp).graphicsLayer { alpha = pausedAlpha * 0.9f },
+            modifier = Modifier.align(Alignment.Center).size(56.dp).graphicsLayer { alpha = pausedAlpha * 0.9f * chrome },
         )
         if (!shorts.commentsOpen) {
             ShortsRail(
-                shorts, page, enabled = onScreen,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = overlayBottom),
+                shorts, page, enabled = onScreen && !shorts.uiHidden,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = overlayBottom)
+                    .graphicsLayer { alpha = chrome },
             )
         }
         thumbs.forEach { thumb -> key(thumb) { ThumbBurst(thumb, onDone = { thumbs.remove(thumb) }) } }
@@ -1512,36 +1635,65 @@ private fun ShortPage(shorts: ShortsState, page: Int, overlayBottom: Dp, barProg
  * down, and a quick flick then came out as a tap that paused instead of a swipe), and a touch
  * that travels past touch slop is no tap. A lone tap waits out the double-tap timeout; a second
  * one within it is [onDoubleTap], and so is every further tap that follows as quickly (a run of
- * thumbs, as on YouTube) — none of them pause.
+ * thumbs, as on YouTube) — none of them pause. Holding still for [HoldMs] calls [onHoldStart]
+ * (hiding the interface) and [onHoldEnd] on release; a held touch is never a tap or a like.
  */
-private fun Modifier.shortTaps(key: Any, onTap: () -> Unit, onDoubleTap: (Offset) -> Unit) =
-    this.then(
-        Modifier.pointerInput(key) {
-            val doubleTapMs = viewConfiguration.doubleTapTimeoutMillis
-            coroutineScope {
-                var pendingTap: Job? = null
-                var lastUp = Long.MIN_VALUE / 2
-                var liking = false
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val up = waitForUpOrCancellation() ?: return@awaitEachGesture
-                    if ((up.position - down.position).getDistance() >= viewConfiguration.touchSlop ||
-                        up.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
-                    ) return@awaitEachGesture
-                    val follows = down.uptimeMillis - lastUp < (if (liking) ThumbRunWindowMs else doubleTapMs)
-                    lastUp = up.uptimeMillis
-                    pendingTap?.cancel()
-                    if (follows) {
-                        liking = true
-                        onDoubleTap(up.position)
-                    } else {
-                        liking = false
-                        pendingTap = launch { delay(doubleTapMs); onTap() }
+private fun Modifier.shortTaps(
+    key: Any,
+    onTap: () -> Unit,
+    onDoubleTap: (Offset) -> Unit,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit,
+) = this.then(
+    Modifier.pointerInput(key) {
+        val doubleTapMs = viewConfiguration.doubleTapTimeoutMillis
+        coroutineScope {
+            var pendingTap: Job? = null
+            var lastUp = Long.MIN_VALUE / 2
+            var liking = false
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var holding = false
+                val hold = launch {
+                    delay(HoldMs)
+                    holding = true
+                    onHoldStart()
+                }
+                try {
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (holding) break
+                            val up = change
+                            if ((up.position - down.position).getDistance() >= viewConfiguration.touchSlop ||
+                                up.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
+                            ) return@awaitEachGesture
+                            val follows = down.uptimeMillis - lastUp < (if (liking) ThumbRunWindowMs else doubleTapMs)
+                            lastUp = up.uptimeMillis
+                            pendingTap?.cancel()
+                            if (follows) {
+                                liking = true
+                                onDoubleTap(up.position)
+                            } else {
+                                liking = false
+                                pendingTap = launch { delay(doubleTapMs); onTap() }
+                            }
+                            return@awaitEachGesture
+                        }
+                        // A swipe (including one after the hold began) belongs to the pager.
+                        if ((change.position - down.position).getDistance() >= viewConfiguration.touchSlop) break
                     }
+                } finally {
+                    hold.cancel()
+                    if (holding) onHoldEnd()
                 }
             }
-        },
-    )
+        }
+    },
+)
+
+/** How long a still finger hides the Shorts interface. */
+private const val HoldMs = 300L
 
 /** A run of double-tap thumbs carries on while each tap comes this soon after the last. */
 private const val ThumbRunWindowMs = 600L

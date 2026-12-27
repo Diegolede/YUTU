@@ -576,14 +576,35 @@ object InnerTube {
     // ── Shorts ─────────────────────────────────────────────────────────────────
 
     /**
-     * One page of the Shorts feed; [token] null for the first. YouTube's Shorts feed is no browse
-     * page but the "reel sequence" that follows one short (reel/reel_watch_sequence, as on
-     * youtube.com/shorts). The first page starts from a seed: signed in, the first short on your
-     * Home (so the sequence is yours); else, or with none there, one from a public "shorts"
-     * search — the sequence then works anonymously (checked 2026-10-28). The seed plays first.
+     * One page of the Shorts feed; [token] null for the first. YouTube's Shorts tab doesn't use a
+     * browse page either: it opens `reel/reel_item_watch` with
+     * `REEL_WATCH_INPUT_TYPE_SEEDLESS`, whose `sequenceContinuation` is the account's own
+     * personalised Shorts sequence, and pages it with `reel/reel_watch_sequence`. Signed out there's
+     * no personalised sequence, so we seed it with a short from Home (or a public "shorts" search)
+     * and follow on from that one. That seed plays first.
      */
     suspend fun shorts(token: String? = null): FeedPage = withContext(Dispatchers.IO) {
         if (token != null) return@withContext parseShorts(postAny("reel/reel_watch_sequence", JSONObject().put("sequenceParams", token)))
+        if (Account.signedIn) {
+            val seedless = runCatching {
+                post(
+                    "reel/reel_item_watch",
+                    JSONObject()
+                        .put("params", "CA8%3D")
+                        .put("disablePlayerResponse", true)
+                        .put("inputType", "REEL_WATCH_INPUT_TYPE_SEEDLESS"),
+                )
+            }.getOrNull()
+            val seq = seedless?.optString("sequenceContinuation")?.ifBlank { null }
+            if (seq != null) {
+                val first = seedless.optJSONObject("replacementEndpoint")
+                    ?.optJSONObject("reelWatchEndpoint")?.optString("videoId")?.takeIf { it.length == 11 }
+                val page = parseShorts(post("reel/reel_watch_sequence", JSONObject().put("sequenceParams", seq)))
+                val videos = if (first == null || page.videos.any { it.id == first }) page.videos
+                else listOf(shortItem(first, null)) + page.videos
+                if (videos.isNotEmpty()) return@withContext page.copy(videos = videos)
+            }
+        }
         val seed = shortsSeed() ?: throw IOException("YouTube didn't offer any Shorts right now.")
         val page = parseShorts(postAny("reel/reel_watch_sequence", JSONObject().put("sequenceParams", reelSequenceParams(seed))))
         page.copy(videos = listOf(shortItem(seed, null)) + page.videos.filter { it.id != seed })
@@ -629,7 +650,12 @@ object InnerTube {
             val frame = reel.optJSONObject("thumbnail")?.collectStrings("url")?.firstOrNull()
             videos.putIfAbsent(id, shortItem(id, frame))
         }
-        val next = root.optJSONObject("continuationEndpoint")?.optJSONObject("continuationCommand")?.optString("token")?.ifBlank { null }
+        // The sequence's own continuation comes in one of these three shapes, depending on
+        // whether it was seeded or seedless (and on YouTube's current response format).
+        val endpoint = root.optJSONObject("continuationEndpoint")
+        val next = root.optString("continuation").ifBlank { null }
+            ?: endpoint?.optJSONObject("continuationCommand")?.optString("token")?.ifBlank { null }
+            ?: endpoint?.optJSONObject("reelWatchSequenceContinuationEndpoint")?.optString("sequenceParams")?.ifBlank { null }
         return FeedPage(videos.values.toList(), next)
     }
 

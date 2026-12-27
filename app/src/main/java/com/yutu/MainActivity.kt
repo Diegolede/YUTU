@@ -521,12 +521,17 @@ fun YutuApp() {
                         Tab.Library -> LibraryScreen(
                             lib, contentPadding, onOpen = player::open,
                             onOpenPlaylist = { navigator.push(AppRoute.Playlist(it)) },
+                            onOpenHistory = { navigator.push(AppRoute.History) },
                             onSearch = openSearchPage,
                             onSignIn = { signingIn = true }, onAccount = openSettingsPage,
                             scrollToTop = scrollToTop[Tab.Library] ?: 0, pullState = libraryPull,
                         )
                     }
                     AppRoute.Search -> SearchScreen(search, contentPadding, onOpen = player::open)
+                    AppRoute.History -> HistoryScreen(
+                        lib, contentPadding, onOpen = player::open,
+                        scrollToTop = scrollToTop[Tab.Library] ?: 0,
+                    )
                     AppRoute.Settings -> SettingsScreen(
                         player, section = null, query = settingsQuery, onQuery = { settingsQuery = it },
                         onOpenSection = { navigator.push(AppRoute.SettingsSection(it)) },
@@ -648,10 +653,15 @@ fun YutuApp() {
             )
         }
 
-        // The nav pill steps down out of the way of the comments panel (its composer sits there).
+        // The nav pill steps down out of the way of the comments panel (its composer sits there),
+        // and fades out with the rest of the Shorts UI while a finger is held on the video.
         val navAside by animateFloatAsState(
             if ((player.sheet.isPanel && playerOpen) || shorts.commentsOpen) 1f else 0f,
             if (reduced) snap() else tween(280, easing = Motion.Emphasized), label = "navAside",
+        )
+        val navHoldAlpha by animateFloatAsState(
+            if (tab == Tab.Shorts && shorts.uiHidden) 0f else 1f,
+            if (reduced) snap() else tween(140), label = "navHoldAlpha",
         )
         // A tab is a fresh start: everything pushed over the old one goes with it.
         val onSelectTab: (Tab) -> Unit = { selected ->
@@ -698,7 +708,7 @@ fun YutuApp() {
                     .padding(bottom = stackBottom)
                     .graphicsLayer {
                         translationY = navAside * (NavHeight + stackBottom + 24.dp).toPx()
-                        alpha = 1f - navAside
+                        alpha = (1f - navAside) * navHoldAlpha
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {

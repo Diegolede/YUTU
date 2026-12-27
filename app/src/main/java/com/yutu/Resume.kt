@@ -76,11 +76,11 @@ object ResumeStore {
  * Newest first; rewatching moves a video to the front. Written from [PlayerState].
  */
 object WatchHistory {
-    private const val MAX = 100
+    private const val MAX = 500
     private const val KEY = "items"
 
     private var prefs: SharedPreferences? = null
-    /** Newest first; observable so Library updates as videos play. */
+    /** Newest first; observable so Library and History update as videos play. */
     var videos by mutableStateOf<List<VideoItem>>(emptyList())
         private set
 
@@ -97,6 +97,17 @@ object WatchHistory {
         }.take(MAX)
         videos = next
         persist(next)
+    }
+
+    /** Removes one video from the history, as YouTube's × on a history row does. */
+    fun remove(id: String) = save(videos.filterNot { it.id == id })
+
+    /** Clears the history kept on this phone. */
+    fun clear() = save(emptyList())
+
+    private fun save(items: List<VideoItem>) {
+        videos = items
+        persist(items)
     }
 
     private fun load(p: SharedPreferences): List<VideoItem> {

@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
@@ -350,6 +351,7 @@ fun LibraryScreen(
     contentPadding: PaddingValues,
     onOpen: (VideoItem) -> Unit,
     onOpenPlaylist: (PlaylistRef) -> Unit,
+    onOpenHistory: () -> Unit,
     onSearch: () -> Unit,
     onSignIn: () -> Unit,
     onAccount: () -> Unit,
@@ -372,7 +374,16 @@ fun LibraryScreen(
             contentPadding = contentPadding.withTop(pageContentTop()),
         ) {
             item(key = "page-title") { LargePageTitle("Library", fontSize = LargePageTitleCompactFontSize) }
-            item(key = "historyTitle") { SectionTitle("History") }
+            item(key = "historyTitle") {
+                Row(Modifier.fillMaxWidth().padding(end = 12.dp)) {
+                    Box(Modifier.weight(1f).alignByBaseline().pressable(onClick = onOpenHistory)) {
+                        SectionTitle(stringResource(R.string.ui_history))
+                    }
+                    Box(Modifier.alignByBaseline()) {
+                        TextLink(stringResource(R.string.ui_history_see_all), onOpenHistory)
+                    }
+                }
+            }
             item(key = "history") {
                 val history = if (signedIn) lib.history.videos else localHistory
                 when {
@@ -523,7 +534,7 @@ fun PlaylistScreen(
 }
 
 @Composable
-private fun TextLink(text: String, onClick: () -> Unit) {
+internal fun TextLink(text: String, onClick: () -> Unit) {
     Text(
         text,
         color = MaterialTheme.colorScheme.primary,
